@@ -1,0 +1,403 @@
+name: CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/confluence-export-api
+  PYTHON_VERSION: '3.14'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Test stage: dependencies, unit tests, static analysis and secret scanning.
+  # ---------------------------------------------------------------------------
+  python_dependencies_test:
+    name: Python Dependencies Test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@e94b78cf92e2b923f6c9d7a8b5c9e1d3a3b4c5a6  # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check dependencies
+        run: pip check
+
+      - name: Verify imports
+        run: |
+          python -c "import boto3, fastapi, requests, dotenv, truststore, uvicorn; print('All API imports successful')"
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  static_code_analysis:
+    name: Static Code Analysis
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@e94b78cf92e2b923f6c9d7a8b5c9e1d3a3b4c5a6  # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Install linting tools
+        run: |
+          pip install "flake8==7.5.0" "bandit==1.9.4"
+
+      - name: Run flake8 linting
+        run: |
+          python -m flake8 api.py storage.py state.py confluence_client.py export_confluence.py confluence_to_markdown.py confluence_s3_config.py clients.py healthcheck.py tests/
+
+      - name: Run bandit security scan
+        run: |
+          python -m bandit -r api.py storage.py state.py confluence_client.py export_confluence.py confluence_to_markdown.py confluence_s3_config.py clients.py healthcheck.py -f json -o bandit-report.json || true
+          python -m bandit -r api.py storage.py state.py confluence_client.py export_confluence.py confluence_to_markdown.py confluence_s3_config.py clients.py healthcheck.py
+
+      - name: Upload Bandit report
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        if: always()
+        with:
+          name: bandit-report
+          path: bandit-report.json
+          retention-days: 7
+
+  secret_scanning:
+    name: Secret Scanning
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@6d6e1a724f1b4b9e5e9c5e7a6b8c9e9c5a4b3c2d  # v2
+        with:
+          args: detect --source . --no-banner --report-format json --report-path gitleaks-report.json --exit-code 1
+
+      - name: Upload gitleaks report
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        if: always()
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Version stage: compute the next patch version on main only.
+  # ---------------------------------------------------------------------------
+  prepare_version:
+    name: Prepare Version
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    outputs:
+      new_version: ${{ steps.set_version.outputs.new_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git
+        run: |
+          git config user.email "confluence-ci@localhost"
+          git config user.name "Confluence CI"
+
+      - name: Calculate new version
+        id: set_version
+        run: |
+          set -e
+          CURRENT_VERSION="$(cat VERSION)"
+          MAJOR="$(echo "${CURRENT_VERSION}" | cut -d. -f1)"
+          MINOR="$(echo "${CURRENT_VERSION}" | cut -d. -f2)"
+          PATCH="$(echo "${CURRENT_VERSION}" | cut -d. -f3)"
+          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+
+          while true; do
+            if git ls-remote --exit-code --tags origin "refs/tags/v${NEW_VERSION}" >/dev/null 2>&1; then
+              PATCH=$((PATCH + 1))
+              NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            else
+              STATUS=$?
+              if [ "$STATUS" -eq 2 ]; then
+                break
+              fi
+              echo "Could not query remote tags (git ls-remote exit ${STATUS})." >&2
+              exit "$STATUS"
+            fi
+          done
+
+          echo "Current version: ${CURRENT_VERSION}"
+          echo "New version: ${NEW_VERSION}"
+          printf '%s\n' "${NEW_VERSION}" > VERSION
+          echo "new_version=${NEW_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Upload VERSION artifact
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: version
+          path: VERSION
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Build stage: build the image and export it as an artifact.
+  # ---------------------------------------------------------------------------
+  docker_build:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    outputs:
+      build_image: ${{ steps.set_build_image.outputs.build_image }}
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: [python_dependencies_test, prepare_version]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+
+      - name: Download VERSION artifact
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: version
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@9578422025ca50472097d03f65c27f3b57ef3a83  # v3
+
+      - name: Build Docker image
+        id: build
+        uses: docker/build-push-action@cb04683a8e666e0d99b8b4d35f21a8c172e4c1ee  # v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:ci-${{ github.sha }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test built image
+        run: |
+          set -e
+          BUILD_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:ci-${{ github.sha }}"
+          docker run --rm \
+            -e CONFLUENCE_BASE_URL=https://example.invalid \
+            -e CONFLUENCE_TOKEN=ci-smoke-test \
+            -e AWS_ENDPOINT_URL=http://127.0.0.1:4566 \
+            -e AWS_ACCESS_KEY_ID=ci \
+            -e AWS_SECRET_ACCESS_KEY=ci \
+            "${BUILD_IMAGE}" python -c "import api; print('Image import smoke test passed')"
+
+      - name: Save Docker image as artifact
+        run: |
+          set -e
+          BUILD_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:ci-${{ github.sha }}"
+          docker save "${BUILD_IMAGE}" -o image.tar
+          echo "BUILD_IMAGE=${BUILD_IMAGE}" > build.env
+
+      - name: Set build image output
+        id: set_build_image
+        run: |
+          echo "build_image=$(cat build.env | cut -d= -f2)" >> $GITHUB_OUTPUT
+
+      - name: Upload Docker image artifact
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: docker-image
+          path: |
+            image.tar
+            build.env
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Scan stage: scan the exact image built above.
+  # ---------------------------------------------------------------------------
+  docker_image_scan:
+    name: Docker Image Scan
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: docker_build
+    steps:
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: docker-image
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@8448832d625e0c5e8a5f5c8e7b9a6d1f4c5e8b2c  # master
+        with:
+          image-ref: 'image.tar'
+          format: 'json'
+          output: 'trivy-report.json'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+
+      - name: Upload Trivy report
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        if: always()
+        with:
+          name: trivy-report
+          path: trivy-report.json
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Push stage: publish the scanned image. Main only.
+  # ---------------------------------------------------------------------------
+  docker_push:
+    name: Docker Push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs:
+      - docker_build
+      - docker_image_scan
+      - prepare_version
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: docker-image
+
+      - name: Download VERSION artifact
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: version
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@9578422025ca50472097d03f65c27f3b57ef3a83  # v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@39206735ad82c6719841927c31a89970d2b99850  # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load and tag images
+        run: |
+          set -e
+          source build.env
+          RELEASE_VERSION="$(cat VERSION)"
+          FINAL_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${RELEASE_VERSION}"
+          LATEST_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+
+          echo "Loading ${BUILD_IMAGE} ..."
+          docker load -i image.tar
+          docker tag "${BUILD_IMAGE}" "${FINAL_IMAGE}"
+          docker tag "${BUILD_IMAGE}" "${LATEST_IMAGE}"
+
+      - name: Push images
+        run: |
+          set -e
+          RELEASE_VERSION="$(cat VERSION)"
+          FINAL_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${RELEASE_VERSION}"
+          LATEST_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+
+          echo "Pushing ${FINAL_IMAGE} ..."
+          docker push "${FINAL_IMAGE}"
+          docker push "${LATEST_IMAGE}"
+          echo "Images pushed: ${FINAL_IMAGE} and ${LATEST_IMAGE}"
+
+  # ---------------------------------------------------------------------------
+  # Release stage: commit the already-built VERSION and create the git tag.
+  # ---------------------------------------------------------------------------
+  release_version:
+    name: Release Version
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs:
+      - prepare_version
+      - docker_push
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download VERSION artifact
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: version
+
+      - name: Configure Git
+        run: |
+          git config user.email "confluence-ci@localhost"
+          git config user.name "Confluence CI"
+
+      - name: Create release commit and tag
+        run: |
+          set -e
+          RELEASE_VERSION="$(cat VERSION)"
+          echo "Creating release ${RELEASE_VERSION}..."
+
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/v${RELEASE_VERSION}" >/dev/null 2>&1
+          TAG_STATUS=$?
+          set -e
+
+          if [ "$TAG_STATUS" -eq 0 ]; then
+            echo "Tag v${RELEASE_VERSION} already exists on the remote; release is already published."
+            exit 0
+          fi
+          if [ "$TAG_STATUS" -ne 2 ]; then
+            echo "ERROR: cannot access the remote repository (git ls-remote exit ${TAG_STATUS})."
+            exit "$TAG_STATUS"
+          fi
+
+          git add VERSION
+          if git diff --cached --quiet; then
+            echo "VERSION already matches ${RELEASE_VERSION}; tagging the current commit."
+          else
+            git commit -m "chore(release): bump version to ${RELEASE_VERSION} [skip ci]"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/v${RELEASE_VERSION}" >/dev/null; then
+            git tag -d "v${RELEASE_VERSION}" >/dev/null
+          fi
+          git tag -a "v${RELEASE_VERSION}" -m "release ${RELEASE_VERSION}" HEAD
+
+          if ! git push origin HEAD:main "refs/tags/v${RELEASE_VERSION}"; then
+            echo "ERROR: could not push the release commit and tag."
+            exit 1
+          fi
+          echo "Released v${RELEASE_VERSION}."
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@b4ca38a8c43ee2f58a8c1f7a1b6c8d7e9f0a1b2c  # v2
+        with:
+          tag_name: v${{ needs.prepare_version.outputs.new_version }}
+          name: Release v${{ needs.prepare_version.outputs.new_version }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            image.tar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
