@@ -1,0 +1,325 @@
+stages:
+  - test
+  - version
+  - build
+  - scan
+  - push
+  - release
+
+# Docker image specific to this repository:
+#   ${CI_REGISTRY_IMAGE} = registry.gitlab.com/<group>/<project>
+variables:
+  REGISTRY_IMAGE: ${CI_REGISTRY_IMAGE}
+
+# Jobs run on the shared shell-executor runner. The runner host must provide
+# python3 + python3-venv, git, docker, gitleaks and trivy.
+default:
+  tags:
+    - confluence-export
+
+# Create pipelines for merge requests and for every update to the default
+# branch. A merge into main and a direct push to main are both push pipelines
+# on main, so both run the same complete workflow.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Run on every commit in a merge request, on direct pushes to main, and on
+# other updates to the default branch (web, API, schedules).
+.mr_main_rules: &mr_main_rules
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Main-only jobs: run for merges and for direct pushes to main.
+.main_rules: &main_rules
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ---------------------------------------------------------------------------
+# Test stage: dependencies, unit tests, static analysis and secret scanning.
+# Runs on every commit in a PR and on main.
+# ---------------------------------------------------------------------------
+
+.python_test_setup: &python_test_setup
+  stage: test
+  <<: *mr_main_rules
+  before_script:
+    - echo "Preparing Python environment..."
+    - python3 --version
+    - rm -rf .venv
+    - python3 -m venv .venv
+    - .venv/bin/python -m pip install --upgrade pip
+    - .venv/bin/python -m pip install -r requirements.txt
+
+python_dependencies_test:
+  <<: *python_test_setup
+  script:
+    - echo "Checking project dependencies..."
+    - .venv/bin/python -m pip check
+    - .venv/bin/python -c "import boto3, fastapi, requests, dotenv, truststore, uvicorn; print('All API imports successful')"
+    - echo "Running unit tests..."
+    - .venv/bin/python -m unittest discover -s tests -p "test_*.py" -v
+
+static_code_analysis:
+  stage: test
+  <<: *mr_main_rules
+  before_script:
+    - rm -rf .venv
+    - python3 -m venv .venv
+    - .venv/bin/python -m pip install --upgrade pip
+    - .venv/bin/python -m pip install "flake8==7.5.0" "bandit==1.9.4"
+  script:
+    - echo "Running flake8 linting..."
+    - .venv/bin/python -m flake8 api.py storage.py state.py confluence_client.py export_confluence.py confluence_to_markdown.py confluence_s3_config.py clients.py healthcheck.py tests/
+    - echo "Running bandit security scan..."
+    - .venv/bin/python -m bandit -r api.py storage.py state.py confluence_client.py export_confluence.py confluence_to_markdown.py confluence_s3_config.py clients.py healthcheck.py -f json -o bandit-report.json || true
+    - .venv/bin/python -m bandit -r api.py storage.py state.py confluence_client.py export_confluence.py confluence_to_markdown.py confluence_s3_config.py clients.py healthcheck.py
+    - echo "Static analysis complete!"
+  artifacts:
+    when: always
+    paths:
+      - bandit-report.json
+    expire_in: 1 week
+
+secret_scanning:
+  stage: test
+  <<: *mr_main_rules
+  variables:
+    # Scan the complete commit history, not a shallow clone.
+    GIT_DEPTH: "0"
+  script:
+    - |
+      if ! command -v gitleaks >/dev/null 2>&1; then
+        echo "gitleaks is not installed on this runner. Install it on the runner host first."
+        exit 1
+      fi
+      echo "Running gitleaks secret scan..."
+      gitleaks detect --source . --no-banner --report-format json --report-path gitleaks-report.json --exit-code 1
+      echo "Secret scanning complete!"
+  artifacts:
+    when: always
+    paths:
+      - gitleaks-report.json
+    expire_in: 1 week
+
+# ---------------------------------------------------------------------------
+# Version stage: compute the next patch version on main only.
+# The new VERSION file is an artifact, so the image built below contains the
+# release version. The git commit and tag are created only after a successful
+# image push in the release stage.
+# ---------------------------------------------------------------------------
+
+prepare_version:
+  stage: version
+  <<: *main_rules
+  script:
+    - |
+      set -e
+      CURRENT_VERSION="$(cat VERSION)"
+      MAJOR="$(echo "${CURRENT_VERSION}" | cut -d. -f1)"
+      MINOR="$(echo "${CURRENT_VERSION}" | cut -d. -f2)"
+      PATCH="$(echo "${CURRENT_VERSION}" | cut -d. -f3)"
+      NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+
+      # Do not reuse a version whose tag already exists, for example after a
+      # retry of a release that created the tag but failed to update VERSION.
+      while true; do
+        if git ls-remote --exit-code --tags origin "refs/tags/v${NEW_VERSION}" \
+            >/dev/null 2>&1; then
+          PATCH=$((PATCH + 1))
+          NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+        else
+          STATUS=$?
+          if [ "$STATUS" -eq 2 ]; then
+            break
+          fi
+          echo "Could not query remote tags (git ls-remote exit ${STATUS})." >&2
+          exit "$STATUS"
+        fi
+      done
+
+      echo "Current version: ${CURRENT_VERSION}"
+      echo "New version: ${NEW_VERSION}"
+      printf '%s\n' "${NEW_VERSION}" > VERSION
+      echo "VERSION=${NEW_VERSION}" > version.env
+  artifacts:
+    paths:
+      - VERSION
+    reports:
+      dotenv: version.env
+
+# ---------------------------------------------------------------------------
+# Build stage: build the image and export it as an artifact. Nothing is pushed
+# to the registry here, so pull requests cannot publish images.
+# ---------------------------------------------------------------------------
+
+docker_build:
+  stage: build
+  <<: *mr_main_rules
+  script:
+    - |
+      set -e
+      if ! docker info >/dev/null 2>&1; then
+        echo "Docker is not available to the runner user. Install Docker on the runner and add the runner user to the docker group."
+        exit 1
+      fi
+
+      BUILD_IMAGE="${REGISTRY_IMAGE}:ci-${CI_COMMIT_SHORT_SHA}"
+      echo "Building ${BUILD_IMAGE} ..."
+      # BuildKit's default provenance/SBOM attestations create a manifest
+      # list that the GitLab Container Registry rejects with
+      # "blob unknown to registry". Build a plain image instead. The
+      # --no-cache flag also avoids reusing a cached image that was built
+      # before attestations were disabled.
+      docker build \
+        --pull \
+        --no-cache \
+        --provenance=false \
+        --sbom=false \
+        -t "${BUILD_IMAGE}" \
+        .
+      # Importing the application inside the built image catches missing
+      # COPY entries and syntax errors that a filesystem-based test run misses.
+      docker run --rm \
+        -e CONFLUENCE_BASE_URL=https://example.invalid \
+        -e CONFLUENCE_TOKEN=ci-smoke-test \
+        -e AWS_ENDPOINT_URL=http://127.0.0.1:4566 \
+        -e AWS_ACCESS_KEY_ID=ci \
+        -e AWS_SECRET_ACCESS_KEY=ci \
+        "${BUILD_IMAGE}" python -c "import api; print('Image import smoke test passed')"
+      docker save "${BUILD_IMAGE}" -o image.tar
+      echo "BUILD_IMAGE=${BUILD_IMAGE}" > build.env
+  artifacts:
+    paths:
+      - image.tar
+      - build.env
+    reports:
+      dotenv: build.env
+    expire_in: 1 day
+
+# ---------------------------------------------------------------------------
+# Scan stage: scan the exact image built above. Runs on PRs and main.
+# ---------------------------------------------------------------------------
+
+docker_image_scan:
+  stage: scan
+  <<: *mr_main_rules
+  needs:
+    - docker_build
+  script:
+    - |
+      set -e
+      source build.env
+
+      if ! command -v trivy >/dev/null 2>&1; then
+        echo "trivy is not installed on this runner. Install it on the runner host first."
+        exit 1
+      fi
+
+      echo "Scanning ${BUILD_IMAGE} for vulnerabilities..."
+      trivy image --input image.tar --format json --output trivy-report.json || true
+      trivy image --input image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+      echo "Docker image scan complete!"
+  artifacts:
+    when: always
+    paths:
+      - trivy-report.json
+    expire_in: 1 week
+
+# ---------------------------------------------------------------------------
+# Push stage: publish the scanned image. Main only.
+# ---------------------------------------------------------------------------
+
+docker_push:
+  stage: push
+  <<: *main_rules
+  needs:
+    - docker_build
+    - docker_image_scan
+    - prepare_version
+  script:
+    - |
+      set -e
+      source build.env
+      RELEASE_VERSION="$(cat VERSION)"
+      FINAL_IMAGE="${REGISTRY_IMAGE}:${RELEASE_VERSION}"
+
+      echo "Logging into GitLab Container Registry..."
+      echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
+
+      echo "Loading ${BUILD_IMAGE} ..."
+      docker load -i image.tar
+      docker tag "${BUILD_IMAGE}" "${FINAL_IMAGE}"
+      docker tag "${BUILD_IMAGE}" "${REGISTRY_IMAGE}:latest"
+
+      echo "Pushing ${FINAL_IMAGE} ..."
+      docker push "${FINAL_IMAGE}"
+      docker push "${REGISTRY_IMAGE}:latest"
+      echo "Image pushed: ${FINAL_IMAGE}"
+
+# ---------------------------------------------------------------------------
+# Release stage: commit the already-built VERSION and create the git tag.
+# Runs only after the image was pushed successfully. Main only.
+# ---------------------------------------------------------------------------
+
+release_version:
+  stage: release
+  <<: *main_rules
+  needs:
+    - prepare_version
+    - docker_push
+  script:
+    - |
+      set -e
+      RELEASE_VERSION="$(cat VERSION)"
+      echo "Creating release ${RELEASE_VERSION}..."
+
+      if [ -n "${GITLAB_PAT_TOKEN:-}" ]; then
+        REPO_URL="https://oauth2:${GITLAB_PAT_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      else
+        REPO_URL="https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      fi
+
+      set +e
+      git ls-remote --exit-code --tags "${REPO_URL}" \
+          "refs/tags/v${RELEASE_VERSION}" >/dev/null 2>&1
+      TAG_STATUS=$?
+      set -e
+
+      if [ "$TAG_STATUS" -eq 0 ]; then
+        echo "Tag v${RELEASE_VERSION} already exists on the remote; release is already published."
+        exit 0
+      fi
+      if [ "$TAG_STATUS" -ne 2 ]; then
+        echo "ERROR: cannot access the remote repository (git ls-remote exit ${TAG_STATUS})."
+        echo "Check GITLAB_PAT_TOKEN or CI_JOB_TOKEN permissions."
+        exit "$TAG_STATUS"
+      fi
+
+      git config user.email "confluence-ci@localhost"
+      git config user.name "Confluence CI"
+      git add VERSION
+      if git diff --cached --quiet; then
+        echo "VERSION already matches ${RELEASE_VERSION}; tagging the current commit."
+      else
+        git commit -m "chore(release): bump version to ${RELEASE_VERSION} [skip ci]"
+      fi
+
+      # A previous failed job in the reused shell workspace may have left the
+      # local tag behind. The remote tag was checked above, so recreating it is
+      # safe.
+      if git rev-parse -q --verify "refs/tags/v${RELEASE_VERSION}" >/dev/null; then
+        git tag -d "v${RELEASE_VERSION}" >/dev/null
+      fi
+      git tag -a "v${RELEASE_VERSION}" -m "release ${RELEASE_VERSION}" HEAD
+
+      if ! git push "${REPO_URL}" HEAD:main "refs/tags/v${RELEASE_VERSION}"; then
+        echo "ERROR: could not push the release commit and tag."
+        echo "Allow Git push requests for job tokens in Settings > CI/CD > Job token permissions,"
+        echo "or define a masked GITLAB_PAT_TOKEN project access token with write_repository."
+        exit 1
+      fi
+      echo "Released v${RELEASE_VERSION}."

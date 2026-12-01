@@ -1,0 +1,6 @@
+boto3==1.43.111
+python-dotenv==1.2.4
+requests==2.34.2
+truststore==0.10.4
+fastapi>=0.100.0
+uvicorn[standard]>=0.20.0

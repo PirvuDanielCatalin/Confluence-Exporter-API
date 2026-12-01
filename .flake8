@@ -1,0 +1,8 @@
+[flake8]
+max-line-length = 100
+extend-ignore = E203,W503
+per-file-ignores =
+    # truststore must be injected before boto3/botocore are imported.
+    clients.py:E402
+    # Tests set environment variables before importing the application.
+    tests/*:E402
